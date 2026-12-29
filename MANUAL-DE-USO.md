@@ -212,6 +212,7 @@ un fichero 0600 y nunca aparece en logs ni en la línea de comandos.
 | "error: x11vnc no arrancó" | Bootstrap incompleto o dispositivo lento → reintenta; si persiste: `adb shell cat /data/local/tmp/opendex/c/<id>/boot.log` |
 | Instalación APK bloqueada | Permite "orígenes desconocidos" para tu navegador/archivador |
 | `adb push` de proot falla | Falta `adb shell mkdir -p /data/local/tmp/opendex/bin` |
+| "connect: el paquete no pertenece al uid llamante" (u otro código -1/-2/-3) | Desde v0.1.1 el mensaje incluye el diagnóstico real (uid visto, estrategia pm/dumpsys, PATH). Si persiste, reporta el mensaje completo en Issues |
 
 ## 14. Reportar problemas
 

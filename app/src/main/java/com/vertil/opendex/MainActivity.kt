@@ -110,7 +110,16 @@ class MainActivity : ComponentActivity() {
                 val s = bound ?: return@bind
                 val v = runCatching { s.connect(packageName) }.getOrNull()
                 if (v == null || v < 0) {
-                    sessionState = "connect() rechazado (¿uid/paquete?)"
+                    // El porqué real lo sabe el servidor: connectDiag() del
+                    // propio uid (qué uid vio, qué estrategia usó, PATH).
+                    val diag = runCatching { s.connectDiag() }.getOrDefault("")
+                    sessionState = when (v) {
+                        -1 -> "connect: el paquete no pertenece al uid llamante"
+                        -2 -> "connect: error interno del servicio"
+                        -3 -> "connect: sesión ya fijada a otro uid"
+                        null -> "connect falló (¿servicio muerto?)"
+                        else -> "connect rechazado (código $v)"
+                    } + (diag.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "")
                 } else {
                     sessionState = "conectado (protocolo $v)"
                     publishSession(s)

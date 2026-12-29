@@ -75,6 +75,10 @@ class Session private constructor(
         return version
     }
 
+    /** Diagnóstico del último connect() (permitido ANTES de conectar). */
+    @Synchronized
+    fun connectDiag(): String = binderOrNull().connectDiag()
+
     @Synchronized
     fun openPty(containerId: String, rows: Int, cols: Int): PtyHandle {
         // El contrato del proyecto: connect() antes de openPty().

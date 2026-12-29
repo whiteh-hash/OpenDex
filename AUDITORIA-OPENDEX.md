@@ -288,6 +288,31 @@ parte del repo) que prefiere mirrors. El repo solo declara google/mavenCentral.
 **Deuda restante (sin cambio):** smoke test en dispositivo (§6 del documento)
 sigue siendo la frontera — compilar no es ejecutar.
 
+## Addendum R6 — Fallo real en dispositivo: connect() rechazado (v0.1.0)
+
+**Síntoma** (pantallazo del usuario, Shizuku OK): "connect() rechazado
+(¿uid/paquete?)" — el UserService vinculó y respondió, pero la verificación
+paquete↔uid de connect() devolvió -1.
+
+**Causa raíz probable** (v0.1.0 verificaba con una única estrategia frágil):
+`pm list packages --uid N` invocado con ruta RELATIVA ("pm") y parseo
+estricto — falla si el PATH del proceso UserService no incluye /system/bin,
+si el OEM no soporta `--uid`, o si el formato de salida difiere. Fail-closed
+por diseño, pero bloqueaba también al cliente legítimo sin explicación.
+
+**Fixes v0.1.1 (verificados por compilación + 20/20 tests):**
+
+| # | Fix |
+|---|---|
+| 1 | TODOS los binarios del host por ruta absoluta (`/system/bin/pm`, `settings`, `tar`, `setsid`, `dumpsys`) — nunca dependencia del PATH del UserService |
+| 2 | Verificación dual fail-closed: A) `pm list packages --uid` (parse tolerante regex `package:x`); B) fallback `dumpsys package <pkg>` → `userId=` |
+| 3 | Códigos de error granulares (-1 mismatch, -2 interno, -3 uid fijado) + nuevo método AIDL `connectDiag() = 10` |
+| 4 | `connectDiag()`: diagnóstico POR uid llamante (solo ve el suyo) con uid visto, estrategia usada, PATH y salida de pm — la UI lo muestra junto al error |
+| 5 | 2 tests nuevos de los parsers (`parsePmPackageLines`, `parseDumpsysUserIds`) |
+
+Si el fallo persiste en el dispositivo, el propio mensaje de error contendrá
+el diagnóstico completo para el siguiente ciclo.
+
 ## Conclusión del ciclo R4
 
 El pipeline de infraestructura está construido y ha pasado un ciclo completo

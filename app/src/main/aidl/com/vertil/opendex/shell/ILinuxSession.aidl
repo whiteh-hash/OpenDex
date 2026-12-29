@@ -53,6 +53,13 @@ interface ILinuxSession {
     void disconnect() = 9;
 
     /**
+     * Diagnóstico del último connect() del uid LLAMANTE (solo ve su propio
+     * diagnóstico; sin datos de otros clientes). Permitido ANTES de conectar:
+     * es la vía para saber por qué un connect() fue rechazado.
+     */
+    String connectDiag() = 10;
+
+    /**
      * Ciclo de vida Shizuku: el servidor de Shizuku invoca este método al
      * destruir el UserService. NO verifica connect() (el llamante es el
      * propio servidor, no el cliente). Implementa la limpieza (cerrar PTY).

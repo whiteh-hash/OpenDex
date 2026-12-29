@@ -59,6 +59,7 @@ class CoreTest {
         override fun readLog(containerId: String?, name: String?, maxBytes: Int): String = ""
         override fun disconnect() {}
         override fun destroy() {}
+        override fun connectDiag(): String = ""
     }
 
     @Test
@@ -264,6 +265,32 @@ class CoreTest {
         val vt = VtParser()
         vt.feed("\u001b[31mrojo\u001b[0m")
         assertEquals("rojo", vt.render())
+    }
+
+    @Test
+    fun `parsePmPackageLines extrae y deduplica`() {
+        val out = "package:com.vertil.opendex\npackage:com.android.shell\nruido\n" +
+            "package:com.vertil.opendex\n"
+        assertEquals(
+            listOf("com.vertil.opendex", "com.android.shell"),
+            com.vertil.opendex.shell.parsePmPackageLines(out),
+        )
+        // OEM sin soporte de --uid: salida de error -> vacío (usa fallback).
+        assertTrue(
+            com.vertil.opendex.shell.parsePmPackageLines("Error: unknown option --uid").isEmpty(),
+        )
+    }
+
+    @Test
+    fun `parseDumpsysUserIds extrae userIds`() {
+        val out = "User 0: userId=10123 installed=true hidden=false\nUser 10: userId=1010123\n"
+        assertEquals(
+            setOf(10123L, 1010123L),
+            com.vertil.opendex.shell.parseDumpsysUserIds(out),
+        )
+        assertTrue(
+            com.vertil.opendex.shell.parseDumpsysUserIds("Unable to find package: x").isEmpty(),
+        )
     }
 
     @Test

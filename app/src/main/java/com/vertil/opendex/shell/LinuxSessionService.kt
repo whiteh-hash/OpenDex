@@ -78,6 +78,17 @@ class LinuxSessionService() : ILinuxSession.Stub() {
             "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         private const val BASE_PATH = "/data/local/tmp/opendex"
 
+        /** Binarios del HOST por ruta absoluta: el proceso UserService puede
+         *  tener un PATH mínimo; jamás dependemos de él (lección R6). */
+        private const val PM = "/system/bin/pm"
+        private const val DUMPSYS = "/system/bin/dumpsys"
+        private const val SETTINGS = "/system/bin/settings"
+        private const val TAR = "/system/bin/tar"
+        private const val SETSID = "/system/bin/setsid"
+
+        /** Id de paquete cliente plausible (applicationId Android). */
+        private val CLIENT_PACKAGE_ID: Regex = Regex("^[a-zA-Z][a-zA-Z0-9._]{0,200}$")
+
         init {
             System.loadLibrary("opendex_pty")
         }
@@ -103,6 +114,15 @@ class LinuxSessionService() : ILinuxSession.Stub() {
     private var ptyContainer: String? = null
     private val lock = Any()
 
+    /** Diagnóstico del último connect() POR uid (cada cliente ve solo el suyo). */
+    private val diags = mutableMapOf<Int, String>()
+
+    private fun recordDiag(text: String) {
+        synchronized(diags) { diags[Binder.getCallingUid()] = text.take(500) }
+    }
+
+    private fun diagOf(uid: Int): String = synchronized(diags) { diags[uid].orEmpty() }
+
     // ----------------------------------------------------------- uid-gate
 
     private fun enforce() {
@@ -123,8 +143,16 @@ class LinuxSessionService() : ILinuxSession.Stub() {
 
     override fun connect(clientPackage: String?): Int = try {
         connectImpl(clientPackage)
+    } catch (e: Exception) {
+        recordDiag("connect threw ${e.javaClass.simpleName}: ${e.message?.take(160)}")
+        -2
+    }
+
+    /** Diagnóstico del último connect() del uid llamante (solo el suyo). */
+    override fun connectDiag(): String = try {
+        diagOf(Binder.getCallingUid())
     } catch (_: Exception) {
-        -1
+        ""
     }
 
     override fun openPty(
@@ -200,11 +228,42 @@ class LinuxSessionService() : ILinuxSession.Stub() {
     // ------------------------------------------------------ implementación
 
     private fun connectImpl(clientPackage: String?): Int {
+        if (clientPackage == null || !CLIENT_PACKAGE_ID.matches(clientPackage)) {
+            recordDiag("clientPackage inválido")
+            return -1
+        }
         val uid = Binder.getCallingUid()
-        // Verificación sin Context: ¿clientPackage pertenece al uid llamante?
-        if (clientPackage == null || !packagesOfUid(uid).contains(clientPackage)) return -1
+        // Verificación paquete<->uid, DOS estrategias (fail-closed):
+        //  A) pm list packages --uid N  (formato package:<nombre>)
+        //  B) dumpsys package <pkg>     (formato userId=<n>)
+        // A falla silenciosamente en OEMs sin --uid o con PATH raro -> B decide.
+        val pmOut = runCatching {
+            shCapture(listOf(PM, "list", "packages", "--uid", uid.toString()))
+        }.getOrDefault("")
+        val pkgs = parsePmPackageLines(pmOut)
+        if (pkgs.isNotEmpty()) {
+            val ok = pkgs.contains(clientPackage)
+            recordDiag(
+                "uid=$uid vía pm: ${pkgs.size} paquete(s) " +
+                    "[${pkgs.take(3).joinToString(",")}] match=$ok " +
+                    "PATH=${System.getenv("PATH") ?: "<sin PATH>"}",
+            )
+            if (!ok) return -1
+        } else {
+            val dOut = runCatching {
+                shCapture(listOf(DUMPSYS, "package", clientPackage))
+            }.getOrDefault("")
+            val uids = parseDumpsysUserIds(dOut)
+            recordDiag(
+                "uid=$uid vía dumpsys: userIds=[${uids.joinToString(",")}] " +
+                    "PATH=${System.getenv("PATH") ?: "<sin PATH>"} " +
+                    "pmOut=${pmOut.take(80).replace('\n', ' ')}",
+            )
+            if (uids.isEmpty()) return -1 // paquete desconocido: nada verificable
+            if (!uids.contains(uid.toLong())) return -1
+        }
         synchronized(lock) {
-            if (pinnedUid != -1 && pinnedUid != uid) return -1 // el primero que conecta fija sesión
+            if (pinnedUid != -1 && pinnedUid != uid) return -3 // sesión fijada a otro uid
             pinnedUid = uid
         }
         ensureRuntimeDirs()
@@ -386,7 +445,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         val dest = containerDir(containerId)
         dest.mkdirs()
         // Tarball con SHA-256 ya verificado en stageRootfs: supply chain cerrado.
-        val code = sh(listOf("tar", "-xzf", tarball.absolutePath, "-C", dest.absolutePath))
+        val code = sh(listOf(TAR, "-xzf", tarball.absolutePath, "-C", dest.absolutePath))
         if (code == 0) File(dest, ".ready").writeText("ok\n")
         return code
     }
@@ -433,7 +492,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         val sdir = sessionDir(containerId).apply { mkdirs() }
         val pid = startBackground(
             listOf(
-                "setsid", Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
+                SETSID, Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
                 "/usr/sbin/sshd", "-D",
             ),
             envExtra = emptyList(),
@@ -562,7 +621,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         val log = File(sdir, "boot.log")
         val pid = startBackground(
             listOf(
-                "setsid", Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
+                SETSID, Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
                 "/usr/bin/Xvfb", ":$display", "-nolisten", "tcp",
                 "-auth", "/root/.Xauthority",
                 "-screen", "0", "1280x800x24",
@@ -595,7 +654,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         val log = File(sdir, "vnc.log")
         val pid = startBackground(
             listOf(
-                "setsid", Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
+                SETSID, Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
                 "x11vnc", "-display", ":$display",
                 "-localhost",          // SOLO 127.0.0.1
                 "-rfbport", "0",       // puerto efímero; se parsea "PORT=" del log
@@ -642,7 +701,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         // "file changed as we read it" de GNU tar).
         val code = sh(
             listOf(
-                "tar", "-czf", tar.absolutePath,
+                TAR, "-czf", tar.absolutePath,
                 "--exclude=./snapshots",
                 "-C", root.absolutePath, ".",
             ),
@@ -669,7 +728,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         if (!ok) return "HASH_MISMATCH"
         val tmp = File(root.parentFile, "${root.name}.restore-tmp")
         tmp.deleteRecursively(); tmp.mkdirs()
-        if (sh(listOf("tar", "-xzf", tar.absolutePath, "-C", tmp.absolutePath)) != 0) return "FAIL"
+        if (sh(listOf(TAR, "-xzf", tar.absolutePath, "-C", tmp.absolutePath)) != 0) return "FAIL"
         val old = File(root.parentFile, "${root.name}.old")
         old.deleteRecursively()
         if (!root.renameTo(old)) return "FAIL"
@@ -697,7 +756,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
     /** Valor actual de overlay_display_devices ("" si no definido). */
     private fun settingsGet(key: String?): String {
         require(key == "overlay_display_devices") { "clave no permitida" }
-        val raw = shCapture(listOf("settings", "get", "global", "overlay_display_devices")).trim()
+        val raw = shCapture(listOf(SETTINGS, "get", "global", "overlay_display_devices")).trim()
         return if (raw == "null" || raw.isEmpty()) "" else raw
     }
 
@@ -707,7 +766,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         require(value != null && value.length <= 256 && OVERLAY_SPECS.matches(value)) {
             "valor de overlay_display_devices inválido"
         }
-        return sh(listOf("settings", "put", "global", "overlay_display_devices", value))
+        return sh(listOf(SETTINGS, "put", "global", "overlay_display_devices", value))
     }
 
     /** pm grant/revoke de WRITE_SECURE_SETTINGS: SOLO al paquete pineado. */
@@ -715,7 +774,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         if (pkg == null || pkg != clientPackageName()) return -6
         return sh(
             listOf(
-                "pm", if (grant) "grant" else "revoke", pkg,
+                PM, if (grant) "grant" else "revoke", pkg,
                 "android.permission.WRITE_SECURE_SETTINGS",
             ),
         )
@@ -811,20 +870,12 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         return if (ok) proc.exitValue() else -1
     }
 
-    private fun pm(argv: List<String>): String {
-        val proc = ProcessBuilder(argv).redirectErrorStream(true).start()
-        val out = ByteArrayOutputStream()
-        runCatching { proc.inputStream.copyTo(out) }
-        proc.waitFor(15, TimeUnit.SECONDS)
-        return out.toString("UTF-8")
-    }
-
     private fun packagesOfUid(uid: Int): List<String> =
-        pm(listOf("pm", "list", "packages", "--uid", uid.toString()))
-            .lines()
-            .filter { it.startsWith("package:") }
-            .map { it.removePrefix("package:").trim() }
-            .filter { it.isNotEmpty() }
+        parsePmPackageLines(
+            runCatching {
+                shCapture(listOf(PM, "list", "packages", "--uid", uid.toString()))
+            }.getOrDefault(""),
+        )
 
     private fun log(containerId: String, name: String, text: String) {
         runCatching {
@@ -868,7 +919,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         val dest = File(Shell.PRELOAD_LIB)
         if (dest.isFile) return
         // La ruta del APK se deriva de `pm path` (no se acepta input del cliente).
-        val apk = pm(listOf("pm", "path", clientPackageName())).lines()
+        val apk = shCapture(listOf(PM, "path", clientPackageName())).lines()
             .firstOrNull { it.startsWith("package:") }
             ?.removePrefix("package:")?.trim()
             ?: throw IllegalStateException("no se pudo localizar el APK")
@@ -887,3 +938,13 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         return packagesOfUid(uid).firstOrNull() ?: throw IllegalStateException("sin paquete")
     }
 }
+
+/** Extrae nombres de paquete de la salida de `pm list packages` (`package:x`). */
+internal fun parsePmPackageLines(out: String): List<String> =
+    Regex("package:([a-zA-Z0-9._]+)").findAll(out)
+        .map { it.groupValues[1] }.distinct().toList()
+
+/** Extrae los `userId=<n>` de `dumpsys package <pkg>`. */
+internal fun parseDumpsysUserIds(out: String): Set<Long> =
+    Regex("userId=(\\d+)").findAll(out)
+        .map { it.groupValues[1].toLong() }.toSet()
