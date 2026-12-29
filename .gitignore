@@ -1,0 +1,25 @@
+# Build
+.gradle/
+build/
+app/build/
+.cxx/
+*.apk
+*.aab
+
+# IDE
+.idea/
+*.iml
+.kotlin/
+
+# Android SDK local (ruta de máquina)
+local.properties
+
+# Rust
+rust/target/
+target/
+
+# Herramientas propias
+tools/cache/
+
+# Sistema
+.DS_Store

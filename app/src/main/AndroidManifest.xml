@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright 2026 The OpenDex Authors
+  SPDX-License-Identifier: Apache-2.0
+
+  Superficie exportada mínima:
+  - MainActivity: único componente exportado propio (requisito del launcher).
+    No honra ningún intent con extras; solo abre la UI.
+  - DesktopActivity: exported=false, solo se abre desde la propia app.
+  - ShizukuProvider: requerido por la librería para recibir el binder del
+    servidor Shizuku. Exportado PERO protegido por el permiso signature
+    INTERACT_ACROSS_USERS_FULL (solo uid shell/sistema pueden invocarlo);
+    es el mecanismo documentado de Shizuku.
+  - Sin AccessibilityService. Sin servicios ni receivers propios.
+  - El UserService (LinuxSessionService) NO se declara aquí: Shizuku lo
+    instancia desde este APK bajo demanda y entrega el binder solo a esta app.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Declarado para poder concederlo vía el flujo de consentimiento
+         explícito de MainActivity (Aceptar = pm grant, Rechazar = pm revoke).
+         Nunca se solicita por diálogo del sistema ni se auto-concede. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+
+    <application
+        android:label="OpenDex"
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity android:name=".DesktopActivity" android:exported="false" />
+
+        <!-- Requerido por Shizuku (dev.rikka.shizuku:provider): sin este
+             provider el servidor nunca entrega el binder a la app. Protegido
+             por permiso signature: solo shell/sistema pueden conectar. -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+    </application>
+</manifest>

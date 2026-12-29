@@ -1,0 +1,16 @@
+# Copyright 2026 The OpenDex Authors
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "opendex-compositor"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Compositor Wayland de OpenDex (fase 3: esqueleto con autenticación SO_PEERCRED)"
+
+[lib]
+name = "opendex_compositor"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc = "0.2"
+jni = "0.21"
