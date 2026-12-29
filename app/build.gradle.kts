@@ -16,8 +16,23 @@ android {
         applicationId = "com.vertil.opendex"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.2.0"
+    }
+
+    defaultConfig {
+        // El producto es arm64 (rootfs y proot aarch64); sin 32 bits.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Extraer las .so a disco (nativeLibraryDir): el UserService copia
+            // el shim del guest desde ahí. Lección de la auditoría del género.
+            useLegacyPackaging = true
+        }
     }
 
     buildTypes {

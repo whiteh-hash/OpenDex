@@ -53,11 +53,11 @@ interface ILinuxSession {
     void disconnect() = 9;
 
     /**
-     * Diagnóstico del último connect() del uid LLAMANTE (solo ve su propio
-     * diagnóstico; sin datos de otros clientes). Permitido ANTES de conectar:
-     * es la vía para saber por qué un connect() fue rechazado.
+     * Diagnóstico del último fallo del uid LLAMANTE (solo ve el suyo).
+     * Permitido ANTES de conectar: es la vía para saber por qué algo falló
+     * (connect rechazado, openPty con argumentos inválidos, verbo con error…).
      */
-    String connectDiag() = 10;
+    String diag() = 10;
 
     /**
      * Ciclo de vida Shizuku: el servidor de Shizuku invoca este método al

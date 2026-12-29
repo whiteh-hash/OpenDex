@@ -33,10 +33,16 @@ class VncSession(private val session: Session) {
         x11 = x
 
         val res = session.exchange("start_vnc", containerId, x.display.toString())
-        require(res != "FAIL") { "x11vnc no arrancó" }
+        require(res != "FAIL") {
+            "x11vnc no arrancó · " +
+                runCatching { session.diag() }.getOrDefault("").take(200)
+        }
         val (port, password) = res.split('|', limit = 2)
         // OJO: el mensaje NUNCA incluye $res (contiene la contraseña VNC).
-        val p = port.toIntOrNull() ?: throw IllegalStateException("puerto VNC inválido")
+        val p = port.toIntOrNull() ?: throw IllegalStateException(
+            "puerto VNC inválido · " +
+                runCatching { session.diag() }.getOrDefault("").take(200),
+        )
 
         val c = RfbClient.connect("127.0.0.1", p, password)
         c.onUpdate = { x0, y0, w, h -> main.post { onFrame?.invoke(x0, y0, w, h) } }

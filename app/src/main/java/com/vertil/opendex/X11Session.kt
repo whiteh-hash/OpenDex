@@ -23,7 +23,10 @@ class X11Session(private val session: Session) {
         require(d != "NONE") { "sin displays libres" }
         val n = d.toIntOrNull() ?: throw IllegalStateException("display inválido: $d")
         val res = session.exchange("start_xvfb", containerId, n.toString())
-        require(res == "OK") { "Xvfb no arrancó: $res" }
+        require(res == "OK") {
+            "Xvfb no arrancó: $res · " +
+                runCatching { session.diag() }.getOrDefault("").take(200)
+        }
         display = n
         return n
     }

@@ -313,6 +313,81 @@ por diseño, pero bloqueaba también al cliente legítimo sin explicación.
 Si el fallo persiste en el dispositivo, el propio mensaje de error contendrá
 el diagnóstico completo para el siguiente ciclo.
 
+## Addendum R7 — Post-mortem: "terminal no disponible" y la crítica del mantenedor
+
+**Reporte del usuario (v0.1.1, en dispositivo):** "En el primer lanzamiento
+tiene más fallo: terminal no disponible. No quiero parches; te di toda una
+capa de info y lo que me diste fue un prototipo mal construido."
+
+**La crítica es justa y este addendum lo documenta sin maquillaje.** Dos de
+las causas raíz tenían su lección LITERALMENTE escrita en la auditoría de
+Dextop que el proyecto recibió como material de referencia, y no se
+aplicaron. La compilación (R5/R6) validaba estructura y tipos, no
+integración con el dispositivo — y la falta de una pasada de revisión
+orientada a la realidad del device permitió que llegaran defectos de
+integración uno por uno al usuario.
+
+### Causas raíz encontradas al recorrer el camino completo del primer arranque
+
+| # | Defecto | Causa | Lección disponible en la auditoría del género |
+|---|---|---|---|
+| 1 | **Native libs nunca extraídas a disco**: `ensurePreloadCopied` buscaba `libopendex_preload.so` junto al APK; desde hace años `extractNativeLibs=false` por defecto → el fichero no existe → TODO `openPty` moría en ese require ("Terminal no disponible") | No se aplicó `useLegacyPackaging=true` | **SÍ**: audit 03, app/build.gradle.kts:100-106 |
+| 2 | **Shim compilado para bionic (NDK) e inyectado en guest glibc**: un .so con DT_NEEDED bionic (`libc.so`) no carga en el ld.so de Ubuntu → aunque (1) se arreglara, CADA proceso del contenedor moriría al arrancar | Se compiló el shim del guest con el toolchain del host | **SÍ**: audit 04, los preloads del guest de Dextop se construyen con `zig cc aarch64-linux-gnu.2.31` y se empaquetan en jniLibs |
+| 3 | **PROOT_LD_PRELOAD con ruta del host**: el valor se resuelve DENTRO del guest, donde `/data/local/tmp/...` no existe; falta el bind-mount de proot | Diseño no verificado contra la semántica de proot | Parcial (patrón de binds en audit 01) |
+| 4 | **OPENDEX_SESSION_DIR como ruta del host**: el shim corre en procesos del guest; la ruta debe existir EN el contenedor (proot la traduce) | Ídem | — |
+| 5 | **Xvfb ausente del bootstrap**: `BOOTSTRAP_PACKAGES` no incluía `xvfb` → el escritorio habría fallado con "command not found" tras arreglar todo lo anterior | Lista de paquetes incompleta | — |
+| 6 | **tar exit-code ruidoso como no-root** (chown EPERM): podía marcar la extracción como fallida con el contenido correcto | — | — |
+| 7 | **Snapshots auto-incluidos** con `--exclude` cuya semántica varía entre GNU/toybox tar | — | — |
+| 8 | **proot ausente = terminal vacía silenciosa**: execve falla → EOF sin mensaje | — | — |
+
+### Fixes estructurales de v0.2.0 (no parches de síntoma)
+
+1. **Context del UserService**: Shizuku instancia el servicio con
+   `getConstructor(Context)` si existe — ahora lo aceptamos. `connect()`
+   usa `PackageManager.getPackagesForUid()` (API de plataforma, cero
+   parseo de shell) y `ensurePreloadCopied()` usa
+   `applicationInfo.nativeLibraryDir` (ruta exacta). La estrategia shell
+   dual de R6 queda como fallback para tests.
+2. **Shim del guest bien construido**: `native/preload.c` se compila con
+   zig cc pineado (`aarch64-linux-gnu.2.31`, glibc) vía
+   `tools/build_guest_preload.sh`, se empaqueta en
+   `jniLibs/arm64-v8a/libopendex_preload.so` (DT_NEEDED verificado:
+   libc.so.6/libdl.so.2) y el servicio lo copia con tag de versión
+   (recopia forzada al cambiar, limpia restos de versiones viejas).
+   Reproducibilidad verificada (rebuild byte a byte idéntico) y job de CI
+   que detecta drift.
+3. **Inyección correcta**: proot lanza con `-b <shim>:/libopendex_preload.so`
+   + `PROOT_LD_PRELOAD=/libopendex_preload.so` (rutas del GUEST); el shim
+   crea su directorio de sesión (`/tmp/.opendex-s`, vista del guest).
+4. **useLegacyPackaging=true + arm64-v8a only** en el empaquetado.
+5. **Extracción verificada por CONTENIDO** (`bin/bash` presente), con
+   reintento `--no-same-owner`; el exit code de tar ya no decide.
+6. **Snapshots fuera del contenedor** (`$BASE/snap/<id>/`): nunca se
+   auto-incluyen, cero dependencia de `--exclude`.
+7. **Fail-fast accionable**: todo lanzamiento vía proot exige proot
+   presente con mensaje que cita el paso del manual.
+8. **Diagnóstico en TODA la superficie AIDL**: cada catch de run/exchange/
+   openPty registra el fallo (con verbo y excepción) por uid; `diag()`
+   (antes `connectDiag`) lo expone; la UI lo muestra en cada error
+   (terminal, creación, escritorio). "El servidor rechazó la PTY" sin
+   motivo ya no existe.
+9. **Escritorio utilizable al primer frame**: startXvfb lanza también
+   openbox + una xterm de bienvenida.
+
+### Verificación de v0.2.0
+
+- Shim guest: ELF aarch64 glibc, reproducible (cmp idéntico), DT_NEEDED
+  correcto, empaquetado en el APK bajo lib/arm64-v8a.
+- `:app:assembleDebug` + `:app:testDebugUnitTest` 20/20 (ver build R7).
+- CI añade job `guest-preload` (rebuild + drift check con zig pineado).
+
+### Lo que NO cambia
+
+La frontera sigue siendo la misma: desde el sandbox no hay dispositivo
+físico. Lo que sí cambió: cuando algo falle en el teléfono, el mensaje en
+pantalla trae la causa, y las dos clases de error "previsibles y no
+aplicadas" ya no existen.
+
 ## Conclusión del ciclo R4
 
 El pipeline de infraestructura está construido y ha pasado un ciclo completo

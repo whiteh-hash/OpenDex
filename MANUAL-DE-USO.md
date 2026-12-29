@@ -23,7 +23,7 @@ app que **tú** instalas y autorizas — OpenDex nunca se auto-concede nada.
 
 | Requisito | Detalle |
 |---|---|
-| Teléfono Android | 8.0+ (API 26), **arm64** (casi todos los teléfonos modernos) |
+| Teléfono Android | 8.0+ (API 26), **arm64** — desde v0.2.0 el APK solo empaqueta arm64-v8a (el rootfs y proot son aarch64) |
 | Shizuku | Instalado, activo y con permiso concedido a OpenDex |
 | proot | Binario empujado una vez por ADB (paso 3.3) |
 | Internet | Solo para crear el contenedor (~30 MB) e instalar paquetes |
@@ -150,12 +150,13 @@ Los ids se validan en la app **y** en el servicio (doble frontera).
 ```
 /data/local/tmp/opendex/
 ├── c/<id>/            # contenedor (rootfs completo)
-│   ├── apt.log boot.log vnc.log sshd.log   # registros (tail vía app o adb)
-│   └── snapshots/     # instantáneas tar.gz + .sha256
+│   └── apt.log boot.log vnc.log sshd.log   # registros (tail vía app o adb)
+├── snap/<id>/         # instantáneas tar.gz + .sha256 (FUERA del contenedor:
+│                      #  un snapshot nunca se contiene a sí mismo)
 ├── dl/                # tarballs descargados (ya verificados)
 ├── s/<id>/            # sesión: display, pidfiles, vnc.passwd (0600)
 ├── bin/proot          # binario proot (paso 3.3)
-├── lib/               # shim de seguridad (copiado del APK)
+├── lib/               # shim de seguridad del guest (glibc, copiado del APK)
 └── tmp/
 ```
 
@@ -205,6 +206,7 @@ un fichero 0600 y nunca aparece en logs ni en la línea de comandos.
 | Síntoma | Causa probable → solución |
 |---|---|
 | "Shizuku: sin permiso" | Shizuku no corre o falta el permiso → ábrelo, actívalo, vuelve a OpenDex |
+| "Terminal no disponible: <motivo>" | Desde v0.2.0 el mensaje incluye la CAUSA real (proot ausente, rootfs sin preparar, shim sin extraer…). Sigue el motivo; si no es claro, repórtalo tal cual |
 | "falta contenedor válido" | Se abrió el escritorio sin contenedor → selecciónalo en la lista |
 | "sesión no disponible" | El servicio murió → botón "Reintentar sesión" en la terminal |
 | `fallo rc=-1` al crear | proot ausente → §3.3, limpia `c/<id>` y recrea |

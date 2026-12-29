@@ -26,6 +26,13 @@ jobs:
       - name: Tests unitarios JVM
         run: gradle :app:testReleaseUnitTest --stacktrace
 
+  guest-preload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reconstruir shim del guest (zig pineado) y verificar drift
+        run: tools/build_guest_preload.sh --check
+
   rust-check:
     runs-on: ubuntu-latest
     steps:

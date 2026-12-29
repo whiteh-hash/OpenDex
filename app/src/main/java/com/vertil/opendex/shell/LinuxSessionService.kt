@@ -38,7 +38,10 @@ import java.util.concurrent.TimeUnit
  * Ciclo de vida: Shizuku llama a destroy() (código 16777114 del AIDL) al
  * destruir el UserService; ahí se cierra la PTY. Sin onDestroy() de lib.
  */
-class LinuxSessionService() : ILinuxSession.Stub() {
+class LinuxSessionService(private val context: android.content.Context?) : ILinuxSession.Stub() {
+
+    /** Fallback sin Context (tests). Shizuku prefiere el constructor (Context). */
+    constructor() : this(null)
 
     companion object {
         const val PROTOCOL_VERSION = 1
@@ -48,7 +51,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
          * scripts/bootstrap_ubuntu.sh (ruta de desarrollo/manual).
          */
         const val BOOTSTRAP_PACKAGES =
-            "x11vnc openbox xterm xauth openssh-server procps less vim-tiny locales"
+            "x11vnc xvfb openbox xterm xauth openssh-server procps less vim-tiny locales"
 
         /** Config de sshd embebida: SOLO loopback, sin contraseña, sin root. */
         private val SSHD_CONFIG = """
@@ -88,6 +91,15 @@ class LinuxSessionService() : ILinuxSession.Stub() {
 
         /** Id de paquete cliente plausible (applicationId Android). */
         private val CLIENT_PACKAGE_ID: Regex = Regex("^[a-zA-Z][a-zA-Z0-9._]{0,200}$")
+
+        /** Ruta del shim DENTRO del guest (bind-mount de proot). */
+        private const val GUEST_PRELOAD = "/libopendex_preload.so"
+
+        /** Directorio de sesión VISTO POR EL GUEST (proot lo traduce). */
+        private const val GUEST_SESSION_DIR = "/tmp/.opendex-s"
+
+        /** Tag del shim copiado: al cambiar, se recopia (limpia versiones viejas). */
+        private const val PRELOAD_TAG = "v2-glibc"
 
         init {
             System.loadLibrary("opendex_pty")
@@ -148,8 +160,8 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         -2
     }
 
-    /** Diagnóstico del último connect() del uid llamante (solo el suyo). */
-    override fun connectDiag(): String = try {
+    /** Diagnóstico del último fallo del uid llamante (solo ve el suyo). */
+    override fun diag(): String = try {
         diagOf(Binder.getCallingUid())
     } catch (_: Exception) {
         ""
@@ -160,7 +172,8 @@ class LinuxSessionService() : ILinuxSession.Stub() {
     ): ParcelFileDescriptor? = try {
         enforce()
         openPtyImpl(containerId, rows, cols)
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        recordDiag("openPty ${e.javaClass.simpleName}: ${e.message?.take(220)}")
         null
     }
 
@@ -192,14 +205,16 @@ class LinuxSessionService() : ILinuxSession.Stub() {
     ): Int = try {
         enforce()
         runImpl(verb, arg1, arg2, payload)
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        recordDiag("run($verb) ${e.javaClass.simpleName}: ${e.message?.take(220)}")
         -1
     }
 
     override fun exchange(verb: String?, arg1: String?, arg2: String?): String = try {
         enforce()
         exchangeImpl(verb, arg1, arg2)
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        recordDiag("exchange($verb) ${e.javaClass.simpleName}: ${e.message?.take(220)}")
         "ERR"
     }
 
@@ -233,10 +248,27 @@ class LinuxSessionService() : ILinuxSession.Stub() {
             return -1
         }
         val uid = Binder.getCallingUid()
-        // Verificación paquete<->uid, DOS estrategias (fail-closed):
+        // Vía PRINCIPAL: PackageManager con el Context que Shizuku entrega al
+        // UserService. API de plataforma: sin shell, sin PATH, sin formatos OEM.
+        val ctx = context
+        if (ctx != null) {
+            val pkgs = runCatching {
+                ctx.packageManager.getPackagesForUid(uid)
+            }.getOrNull()
+            if (pkgs != null) {
+                val ok = pkgs.contains(clientPackage)
+                recordDiag(
+                    "uid=$uid vía PackageManager: " +
+                        "[${pkgs.take(3).joinToString(",")}] match=$ok",
+                )
+                if (!ok) return -1
+                return pin(uid)
+            }
+            recordDiag("uid=$uid PackageManager=null; cayendo a estrategia shell")
+        }
+        // Fallback sin Context (tests): doble estrategia shell (fail-closed):
         //  A) pm list packages --uid N  (formato package:<nombre>)
         //  B) dumpsys package <pkg>     (formato userId=<n>)
-        // A falla silenciosamente en OEMs sin --uid o con PATH raro -> B decide.
         val pmOut = runCatching {
             shCapture(listOf(PM, "list", "packages", "--uid", uid.toString()))
         }.getOrDefault("")
@@ -262,6 +294,10 @@ class LinuxSessionService() : ILinuxSession.Stub() {
             if (uids.isEmpty()) return -1 // paquete desconocido: nada verificable
             if (!uids.contains(uid.toLong())) return -1
         }
+        return pin(uid)
+    }
+
+    private fun pin(uid: Int): Int {
         synchronized(lock) {
             if (pinnedUid != -1 && pinnedUid != uid) return -3 // sesión fijada a otro uid
             pinnedUid = uid
@@ -276,14 +312,21 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         val root = containerDir(containerId)
         require(root.isDirectory) { "contenedor inexistente" }
         require(File(root, "bin/bash").exists()) { "rootfs no preparado" }
-        ensurePreloadCopied() // fail-closed si falta el shim
+        // fail-closed Y mensaje accionable: sin proot o sin shim no hay guest.
+        require(File(Shell.PROOT).isFile) {
+            "proot no instalado: empuja el binario a ${Shell.PROOT} (paso 3.3 del manual)"
+        }
+        ensurePreloadCopied()
 
         closePtyLocked()
 
-        // argv FIJO: proot + rootfs + bash login. Sin entrada del cliente.
+        // argv FIJO: proot + rootfs + shim bind-mounteado + bash login.
+        // El shim se monta en /libopendex_preload.so (ruta del GUEST) porque
+        // PROOT_LD_PRELOAD se resuelve dentro del contenedor.
         val argv = arrayOf(
-            Shell.PROOT, "-R", root.absolutePath,
-            "-w", "/root", "/bin/bash", "--login",
+            Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
+            "-b", "${Shell.PRELOAD_LIB}:$GUEST_PRELOAD",
+            "/bin/bash", "--login",
         )
         val envp = arrayOf(
             "TERM=xterm-256color",
@@ -291,8 +334,8 @@ class LinuxSessionService() : ILinuxSession.Stub() {
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "LANG=C.UTF-8",
             "PROOT_TMP_DIR=${File(base(), "tmp").absolutePath}",
-            "PROOT_LD_PRELOAD=${Shell.PRELOAD_LIB}",
-            "OPENDEX_SESSION_DIR=${sessionDir(containerId).absolutePath}",
+            "PROOT_LD_PRELOAD=$GUEST_PRELOAD",
+            "OPENDEX_SESSION_DIR=$GUEST_SESSION_DIR",
         )
 
         // pty.c usa buffers static: la llamada se serializa con el lock
@@ -445,9 +488,23 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         val dest = containerDir(containerId)
         dest.mkdirs()
         // Tarball con SHA-256 ya verificado en stageRootfs: supply chain cerrado.
-        val code = sh(listOf(TAR, "-xzf", tarball.absolutePath, "-C", dest.absolutePath))
-        if (code == 0) File(dest, ".ready").writeText("ok\n")
-        return code
+        // tar como no-root hace ruido de permisos (chown); el criterio REAL de
+        // éxito es el contenido: bin/bash presente. Reintento tolerante antes
+        // de declarar fallo.
+        sh(listOf(TAR, "-xzf", tarball.absolutePath, "-C", dest.absolutePath))
+        if (!File(dest, "bin/bash").exists()) {
+            sh(listOf(
+                TAR, "-xzf", tarball.absolutePath, "-C", dest.absolutePath,
+                "--no-same-owner",
+            ))
+        }
+        return if (File(dest, "bin/bash").exists()) {
+            File(dest, ".ready").writeText("ok\n")
+            0
+        } else {
+            recordDiag("extract: bin/bash ausente tras tar (extracción sin contenido)")
+            -7
+        }
     }
 
     private fun bootstrap(containerId: String?): Int {
@@ -491,10 +548,8 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         // El pid guardado es el del tracer (proot); se mata por grupo.
         val sdir = sessionDir(containerId).apply { mkdirs() }
         val pid = startBackground(
-            listOf(
-                SETSID, Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
-                "/usr/sbin/sshd", "-D",
-            ),
+            root,
+            guestArgv = listOf("/usr/sbin/sshd", "-D"),
             envExtra = emptyList(),
             logFile = File(sdir, "sshd.log"),
         )
@@ -511,6 +566,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         if (ptyContainer == containerId) return -3
         dir.deleteRecursively()
         sessionDir(containerId).deleteRecursively()
+        File(File(base(), "snap"), containerId).deleteRecursively()
         return 0
     }
 
@@ -620,8 +676,8 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         // matar tracer+tracees de una vez.
         val log = File(sdir, "boot.log")
         val pid = startBackground(
-            listOf(
-                SETSID, Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
+            root,
+            guestArgv = listOf(
                 "/usr/bin/Xvfb", ":$display", "-nolisten", "tcp",
                 "-auth", "/root/.Xauthority",
                 "-screen", "0", "1280x800x24",
@@ -630,7 +686,21 @@ class LinuxSessionService() : ILinuxSession.Stub() {
             logFile = log,
         )
         File(sdir, "xvfb.pid").writeText(pid.toString())
-        Thread.sleep(1_500) // esqueleto: espera fija de arranque (sin xdpyinfo)
+        Thread.sleep(1_500) // espera fija de arranque (sin xdpyinfo aún)
+        // Gestor de ventanas + una xterm de bienvenida: el escritorio muestra
+        // algo utilizable desde el primer frame.
+        startBackground(
+            root,
+            guestArgv = listOf("/usr/bin/openbox"),
+            envExtra = listOf("DISPLAY=:$display", "XAUTHORITY=/root/.Xauthority"),
+            logFile = log,
+        )
+        startBackground(
+            root,
+            guestArgv = listOf("/usr/bin/xterm"),
+            envExtra = listOf("DISPLAY=:$display", "XAUTHORITY=/root/.Xauthority"),
+            logFile = log,
+        )
         return "OK"
     }
 
@@ -653,8 +723,8 @@ class LinuxSessionService() : ILinuxSession.Stub() {
 
         val log = File(sdir, "vnc.log")
         val pid = startBackground(
-            listOf(
-                SETSID, Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
+            root,
+            guestArgv = listOf(
                 "x11vnc", "-display", ":$display",
                 "-localhost",          // SOLO 127.0.0.1
                 "-rfbport", "0",       // puerto efímero; se parsea "PORT=" del log
@@ -672,6 +742,10 @@ class LinuxSessionService() : ILinuxSession.Stub() {
             if (m != null) return "${m.groupValues[1]}|$password"
             Thread.sleep(200)
         }
+        recordDiag(
+            "start_vnc: sin PORT= en 10 s; vnc.log: " +
+                log.readText().takeLast(220).replace('\n', ' '),
+        )
         return "FAIL"
     }
 
@@ -695,17 +769,11 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         if (ptyContainer == containerId) return "BUSY" // guard: contenedor en uso
         val root = containerDir(containerId)
         require(File(root, ".ready").isFile)
-        val dir = File(root, "snapshots").apply { mkdirs() }
+        // Los snapshots viven FUERA del contenedor ($BASE/snap/<id>/): el
+        // tarball nunca se auto-incluye y no dependemos de --exclude del tar.
+        val dir = File(File(base(), "snap"), containerId).apply { mkdirs() }
         val tar = File(dir, "$name.tar.gz")
-        // Excluir el propio directorio snapshots/ (auto-inclusión anidada y
-        // "file changed as we read it" de GNU tar).
-        val code = sh(
-            listOf(
-                TAR, "-czf", tar.absolutePath,
-                "--exclude=./snapshots",
-                "-C", root.absolutePath, ".",
-            ),
-        )
+        val code = sh(listOf(TAR, "-czf", tar.absolutePath, "-C", root.absolutePath, "."))
         if (code != 0) return "FAIL"
         val hash = sha256OfFile(tar)
         File(dir, "$name.sha256").writeText("$hash\n")
@@ -717,8 +785,9 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         require(name != null && SNAPSHOT_NAME.matches(name))
         if (ptyContainer == containerId) return "BUSY"
         val root = containerDir(containerId)
-        val tar = File(root, "snapshots/$name.tar.gz")
-        val expected = File(root, "snapshots/$name.sha256")
+        val snapDir = File(File(base(), "snap"), containerId)
+        val tar = File(snapDir, "$name.tar.gz")
+        val expected = File(snapDir, "$name.sha256")
         require(tar.isFile && expected.isFile) { "snapshot inexistente" }
         // La restauración EXIGE hash válido (nunca restaurar sin verificar).
         val ok = MessageDigest.isEqual(
@@ -742,7 +811,7 @@ class LinuxSessionService() : ILinuxSession.Stub() {
 
     private fun snapshotList(containerId: String?): String {
         require(containerId != null && Shell.CONTAINER_ID.matches(containerId))
-        val dir = File(containerDir(containerId), "snapshots")
+        val dir = File(File(base(), "snap"), containerId)
         return dir.listFiles { f -> f.name.endsWith(".tar.gz") }
             ?.sortedBy { it.name }
             ?.joinToString("\n") { f ->
@@ -802,15 +871,19 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         stdin: String? = null,
     ): Int {
         require(argv.isNotEmpty())
+        ensureGuestRuntime()
         // argv interno = binarios/flags del contenedor (constantes o validados).
-        val full = listOf(Shell.PROOT, "-R", root.absolutePath, "-w", "/root") + argv
+        val full = listOf(
+            Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
+            "-b", "${Shell.PRELOAD_LIB}:$GUEST_PRELOAD",
+        ) + argv
         val pb = ProcessBuilder(full).redirectErrorStream(true)
         val env = pb.environment()
         env["HOME"] = "/root"
         env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env["PROOT_TMP_DIR"] = File(base(), "tmp").absolutePath
-        env["PROOT_LD_PRELOAD"] = Shell.PRELOAD_LIB
-        env["OPENDEX_SESSION_DIR"] = sessionDir(containerId).absolutePath
+        env["PROOT_LD_PRELOAD"] = GUEST_PRELOAD
+        env["OPENDEX_SESSION_DIR"] = GUEST_SESSION_DIR
         envExtra.forEach { env[it.substringBefore('=')] = it.substringAfter('=') }
         val proc = pb.start()
         if (stdin != null) {
@@ -827,19 +900,33 @@ class LinuxSessionService() : ILinuxSession.Stub() {
      * el grupo entero (-pid), que incluye a proot y a sus tracees.
      */
     private fun startBackground(
-        argv: List<String>, envExtra: List<String>, logFile: File,
+        root: File, guestArgv: List<String>, envExtra: List<String>, logFile: File,
     ): Int {
-        val pb = ProcessBuilder(argv).redirectErrorStream(true)
+        ensureGuestRuntime()
+        val full = listOf(
+            SETSID, Shell.PROOT, "-R", root.absolutePath, "-w", "/root",
+            "-b", "${Shell.PRELOAD_LIB}:$GUEST_PRELOAD",
+        ) + guestArgv
+        val pb = ProcessBuilder(full).redirectErrorStream(true)
         val env = pb.environment()
         env["HOME"] = "/root"
         env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env["PROOT_TMP_DIR"] = File(base(), "tmp").absolutePath
-        env["PROOT_LD_PRELOAD"] = Shell.PRELOAD_LIB
+        env["PROOT_LD_PRELOAD"] = GUEST_PRELOAD
+        env["OPENDEX_SESSION_DIR"] = GUEST_SESSION_DIR
         envExtra.forEach { env[it.substringBefore('=')] = it.substringAfter('=') }
         pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
         val proc = pb.start()
         proc.outputStream.close()
         return pidOf(proc)
+    }
+
+    /** Prepara proot + shim del guest para CUALQUIER lanzamiento vía proot. */
+    private fun ensureGuestRuntime() {
+        require(File(Shell.PROOT).isFile) {
+            "proot no instalado: empuja el binario a ${Shell.PROOT} (paso 3.3 del manual)"
+        }
+        ensurePreloadCopied()
     }
 
     /** pid del proceso hijo (java.lang.Process no lo expone en todas las APIs). */
@@ -914,21 +1001,34 @@ class LinuxSessionService() : ILinuxSession.Stub() {
         listOf("c", "dl", "s", "bin", "lib", "tmp").forEach { File(base(), it).mkdirs() }
     }
 
-    /** Copia el shim LD_PRELOAD desde el APK al árbol shell. Fail-closed. */
+    /**
+     * Copia el shim del GUEST (glibc, empaquetado en jniLibs) al árbol shell.
+     * Fuente exacta: nativeLibraryDir del Context (requiere useLegacyPackaging
+     * para que las .so se extraigan a disco). Sin Context, derivación por
+     * `pm path`. El tag de versión fuerza la recopia al cambiar el binario
+     * (limpia restos de versiones anteriores en el dispositivo).
+     */
     private fun ensurePreloadCopied() {
         val dest = File(Shell.PRELOAD_LIB)
-        if (dest.isFile) return
-        // La ruta del APK se deriva de `pm path` (no se acepta input del cliente).
-        val apk = shCapture(listOf(PM, "path", clientPackageName())).lines()
-            .firstOrNull { it.startsWith("package:") }
-            ?.removePrefix("package:")?.trim()
-            ?: throw IllegalStateException("no se pudo localizar el APK")
-        val libDir = File(File(File(apk).parentFile, "lib"), "arm64")
-        val src = File(libDir, "libopendex_preload.so")
-        require(src.isFile) { "libopendex_preload.so ausente en el APK" }
+        val tagFile = File(Shell.LIB_DIR, ".preload_tag")
+        if (dest.isFile && tagFile.isFile && tagFile.readText() == PRELOAD_TAG) return
+        val src: File = context?.let { ctx ->
+            File(ctx.applicationInfo.nativeLibraryDir, "libopendex_preload.so")
+        } ?: run {
+            val apk = shCapture(listOf(PM, "path", clientPackageName())).lines()
+                .firstOrNull { it.startsWith("package:") }
+                ?.removePrefix("package:")?.trim()
+                ?: throw IllegalStateException("no se pudo localizar el APK")
+            File(File(File(apk).parentFile, "lib"), "arm64/libopendex_preload.so")
+        }
+        require(src.isFile) {
+            "libopendex_preload.so no está extraído en disco " +
+                "(useLegacyPackaging) — ruta probada: ${src.parent}"
+        }
         src.copyTo(dest, overwrite = true)
         dest.setExecutable(false, false); dest.setExecutable(true, true)
         dest.setReadable(false, false); dest.setReadable(true, true)
+        tagFile.writeText(PRELOAD_TAG)
     }
 
     private fun clientPackageName(): String {

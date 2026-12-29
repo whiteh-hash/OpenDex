@@ -35,9 +35,11 @@ Reglas no negociables:
 2. **El servidor no confía en el cliente.** Aunque Shizuku solo entrega el
    binder a la app solicitante (vía ShizukuProvider, protegido con el
    permiso signature INTERACT_ACROSS_USERS_FULL), LinuxSessionService fija
-   el uid llamante en `connect()` (verificando que el paquete pertenece a
-   ese uid con `pm list packages --uid`) y lo exige en TODOS los demás
-   métodos (`enforce()`). Un binder filtrado a otra app es inútil.
+   el uid llamante en `connect()` y lo exige en TODOS los demás métodos
+   (`enforce()`). La verificación usa `PackageManager.getPackagesForUid()`
+   con el Context que Shizuku entrega al UserService (API de plataforma;
+   fallback a shell dual solo sin Context). Un binder filtrado a otra app
+   es inútil.
 3. **Sin ejecución arbitraria.** `run()`/`exchange()` son allowlists de
    verbos; cada verbo construye argv con constantes + argumentos validados
    por regex. Jamás `sh -c`; jamás strings concatenadas.
@@ -57,7 +59,7 @@ Reglas no negociables:
 | Supply chain del rootfs | SHA256SUMS oficial + doble verificación (descarga y staging) | ContainerManager.kt, stage_rootfs |
 | Supply chain de proot | flujo "hashes impresos" con pin | tools/fetch_proot.sh |
 | Compositor en socket enumerable sin auth (ALTO #1 del género) | socket de RUTA con nombre SecureRandom 128b + SO_PEERCRED + allowlist uid; puente JNI con nombres Java_... alineados | rust/src/lib.rs |
-| Abstract sockets del contenedor | shim LD_PRELOAD fail-closed: sin OPENDEX_SESSION_DIR se DENIEGAN; con sesión, bind primero y chmod 0700 después (sin placeholder: bind(2) exige ruta inexistente) | native/preload.c |
+| Abstract sockets del contenedor | shim LD_PRELOAD fail-closed compilado para GLIBC del guest (zig cc aarch64-linux-gnu.2.31, en jniLibs; un .so bionic rompería cada proceso del contenedor), inyectado con `-b` + PROOT_LD_PRELOAD (rutas del guest); sin OPENDEX_SESSION_DIR se DENIEGAN; con sesión, bind primero y chmod 0700 después (sin placeholder: bind(2) exige ruta inexistente) | native/preload.c, tools/build_guest_preload.sh |
 | Escritorio visible en la red | x11vnc -localhost (127.0.0.1) + contraseña aleatoria de 8 chars en passwdfile 0600 (nunca en argv, nunca en mensajes de error) | start_vnc, VncSession |
 | X11 remoto | Xvfb -nolisten tcp + -auth (la cookie la aplica el SERVIDOR X; XAUTHORITY solo la leen clientes) + cookie 128 bits por stdin de xauth | startXvfb |
 | Procesos del contenedor huérfanos al parar | setsid: pidfiles guardan el líder del grupo; kill(-pid) mata tracer (proot) + tracees juntos | stopByPidfile, startBackground |
@@ -66,6 +68,8 @@ Reglas no negociables:
 | PID reuse al señalizar la PTY | campo 22 de /proc/stat comparado antes de kill | closePtyLocked(), pty.c ptyStartTime |
 | Tokens/passwords en logs | cero logging de secreto: logs solo de apt/boot/vnc/sshd/snap con allowlist de nombres | readLog + ALLOWED_LOGS |
 | Bloqueo del hilo principal | arranque del escritorio y keepAlive de sshd en hilos de fondo | DesktopActivity.startDesktop, Integrations |
+| Fallos silenciosos | cada catch de run/exchange/openPty registra diagnóstico por uid; `diag()` lo expone y la UI lo muestra | LinuxSessionService, Session.diag() |
+| .so nunca extraídas a disco | useLegacyPackaging=true; el shim se copia desde nativeLibraryDir con tag de versión (recopia al cambiar) | app/build.gradle.kts, ensurePreloadCopied |
 
 ## 3. Las 16 piezas del pipeline
 
@@ -151,6 +155,13 @@ MEDIOS aplicados como controles:
   R5 — el repo incluye el wrapper 8.14.3 y el proyecto compila
   (assembleDebug + 18/18 tests; ver addendum R5 de AUDITORIA-OPENDEX.md).
   La deuda viva ahora es solo el smoke test en dispositivo.
+- **PROOT_LD_PRELOAD**: la inyección del shim depende de que proot siga
+  soportando esa variable (verificada en proot v5.4.0). Si una versión
+  futura la retirara, el guest funcionaría pero SIN la mitigación de
+  abstract sockets — el job de CI no puede detectarlo; revisar en cada
+  bump de proot.
+- **ARM64 only (v0.2.0)**: sin soporte de dispositivos 32-bit ni
+  emuladores x86 (el rootfs y proot son aarch64).
 
 ## 7. Checklist de seguridad obligatorio (para cada cambio futuro)
 

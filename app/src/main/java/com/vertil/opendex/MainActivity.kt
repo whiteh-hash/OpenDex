@@ -110,9 +110,8 @@ class MainActivity : ComponentActivity() {
                 val s = bound ?: return@bind
                 val v = runCatching { s.connect(packageName) }.getOrNull()
                 if (v == null || v < 0) {
-                    // El porqué real lo sabe el servidor: connectDiag() del
-                    // propio uid (qué uid vio, qué estrategia usó, PATH).
-                    val diag = runCatching { s.connectDiag() }.getOrDefault("")
+                    // El porqué real lo sabe el servidor: diag() del propio uid.
+                    val diag = runCatching { s.diag() }.getOrDefault("")
                     sessionState = when (v) {
                         -1 -> "connect: el paquete no pertenece al uid llamante"
                         -2 -> "connect: error interno del servicio"
@@ -156,7 +155,12 @@ class MainActivity : ComponentActivity() {
                     val rc = ContainerManager.create(s, id, tarball, sha) { phase ->
                         operation = phase
                     }
-                    operation = if (rc == 0) "contenedor $id listo" else "fallo rc=$rc"
+                    operation = if (rc == 0) {
+                        "contenedor $id listo"
+                    } else {
+                        "fallo rc=$rc · " +
+                            runCatching { s.diag() }.getOrDefault("").take(220)
+                    }
                     refreshContainers()
                 } catch (e: Exception) {
                     operation = "error: ${e.message}"

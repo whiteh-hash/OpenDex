@@ -75,16 +75,18 @@ class Session private constructor(
         return version
     }
 
-    /** Diagnóstico del último connect() (permitido ANTES de conectar). */
+    /** Diagnóstico del último fallo del servidor para ESTE cliente. */
     @Synchronized
-    fun connectDiag(): String = binderOrNull().connectDiag()
+    fun diag(): String = binderOrNull().diag()
 
     @Synchronized
     fun openPty(containerId: String, rows: Int, cols: Int): PtyHandle {
         // El contrato del proyecto: connect() antes de openPty().
         checkState(State.Connected, "openPty")
         val pfd = binderOrNull().openPty(containerId, rows, cols)
-            ?: throw IllegalStateException("el servidor rechazó la PTY")
+            ?: throw IllegalStateException(
+                binderOrNull().diag().ifBlank { "el servidor rechazó la PTY" },
+            )
         val handle = PtyHandle(pfd)
         pty = handle
         state = State.PtyOpen

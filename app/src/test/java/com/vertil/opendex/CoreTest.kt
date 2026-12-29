@@ -59,7 +59,7 @@ class CoreTest {
         override fun readLog(containerId: String?, name: String?, maxBytes: Int): String = ""
         override fun disconnect() {}
         override fun destroy() {}
-        override fun connectDiag(): String = ""
+        override fun diag(): String = ""
     }
 
     @Test

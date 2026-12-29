@@ -18,6 +18,12 @@
  *        SO_PEERCRED.
  *   2. connect() a un abstracto -> mismo mapeo a ruta (simetría cliente/servidor).
  *
+ * NOTA DE PLATAFORMA (lección R7): este .so se inyecta con PROOT_LD_PRELOAD
+ * en procesos del GUEST (Ubuntu glibc), por lo que se compila con
+ * tools/build_guest_preload.sh (zig cc -target aarch64-linux-gnu.2.31), NO
+ * con el NDK (bionic). OPENDEX_SESSION_DIR es una ruta VISTA POR EL GUEST
+ * (proot la traduce a su raíz); el shim crea el directorio si no existe.
+ *
  * No se interfiere con ningún otro tipo de socket.
  */
 #define _GNU_SOURCE
@@ -54,6 +60,16 @@ static uint64_t od_fnv1a(const char *s, size_t n) {
     return h;
 }
 
+/* Crea el directorio de sesión una vez (EEXIST es correcto). La ruta es
+ * vista por el guest: proot la traduce a la raíz del contenedor. */
+static int od_dir_ready = 0;
+static void od_ensure_dir(const char *dir) {
+    if (!od_dir_ready) {
+        mkdir(dir, 0700);
+        od_dir_ready = 1;
+    }
+}
+
 /* Construye la ruta de filesystem equivalente al abstracto dado.
  * Devuelve 0 y llena out (len includes NUL), o -1 si no cabe / sin env. */
 static int od_map_path(const char *abstract_name, size_t name_len,
@@ -62,6 +78,7 @@ static int od_map_path(const char *abstract_name, size_t name_len,
     if (dir == NULL || dir[0] != '/' || name_len == 0 || name_len > OD_MAX_NAME) {
         return -1;
     }
+    od_ensure_dir(dir);
     uint64_t h = od_fnv1a(abstract_name, name_len);
     int w = snprintf(out, out_len, "%s/abs-%016llx", dir, (unsigned long long) h);
     if (w < 0 || (size_t) w >= out_len) return -1;

@@ -28,6 +28,7 @@ echo "[opendex-bootstrap] instalando paquetes base…"
 # MANTENER SINCRONIZADO con BOOTSTRAP_PACKAGES (LinuxSessionService.kt).
 apt-get install -y --no-install-recommends \
     x11vnc \
+    xvfb \
     openbox \
     xterm \
     xauth \
