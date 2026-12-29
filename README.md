@@ -129,6 +129,6 @@ El runtime necesita: Shizuku activo + el binario `proot` (obténtalo con
 
 **OpenDex** · 2026 · hecho con ☕ y una manía sana por los sockets sin autenticar
 
-[📄 Arquitectura](ARQUITECTURA.md) · [🔍 Auditoría](AUDITORIA-OPENDEX.md) · [⚖️ Licencia](LICENSE)
+[📘 Manual de uso](MANUAL-DE-USO.md) · [📄 Arquitectura](ARQUITECTURA.md) · [🔍 Auditoría](AUDITORIA-OPENDEX.md) · [⚖️ Licencia](LICENSE)
 
 </div>
